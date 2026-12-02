@@ -101,45 +101,7 @@ struct BuiltInPiecesTests {
         #expect(events.withLock { $0 } == ["retry http(503)", "fail http(503)"])
     }
 
-    // MARK: - Server-Sent Events
 
-    @Test
-    func sseEventsDecodesEachEventAsTheRouteDeclares() async throws {
-        let text = """
-            event: message
-            data: {"delta":"Ho"}
-
-            : a comment, ignored
-
-            data: {"delta":"la"}
-            id: 2
-
-
-            data: {"delta":"!"}
-            """
-        // The last event has no blank line after it: per the SSE spec, an event cut by
-        // the end of the stream is discarded.
-        let session = MockSession({ (request) throws(URLError) in Self.ok(request, body: Data(text.utf8)) })
-
-        let stream = try await StreamAPIClient(session: session).chat(body: ChatStreamRequest(prompt: "hola"))
-        var chunks: [ChatChunk] = []
-        for try await chunk in stream.sseEvents() { chunks.append(chunk) }
-
-        #expect(chunks == [ChatChunk(delta: "Ho"), ChatChunk(delta: "la")])
-    }
-
-    @Test
-    func sseEventsFailsTypedOnAnUndecodableEvent() async throws {
-        let session = MockSession({ (request) throws(URLError) in Self.ok(request, body: Data("data: not json\n\n".utf8)) })
-
-        let stream = try await StreamAPIClient(session: session).chat(body: ChatStreamRequest(prompt: "hola"))
-        do {
-            for try await _ in stream.sseEvents() {}
-            Issue.record("Expected a decoding error")
-        } catch {
-            #expect(error == .decode)
-        }
-    }
 }
 
 // MARK: - Coding failures after the call

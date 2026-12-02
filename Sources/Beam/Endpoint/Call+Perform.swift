@@ -22,6 +22,7 @@ extension Call {
     func perform<Output>(
         _ operation: EndpointContext.Operation,
         accept: ContentType? = nil,
+        headers: [String: String] = [:],
         uploading content: UploadContent? = nil,
         resumeFrom resumeData: Data? = nil,
         after previous: (error: APIError<Failure>, attempt: EndpointContext.Attempt)? = nil,
@@ -35,6 +36,9 @@ extension Call {
         let monitors = [LogMonitor(log: log, maxAttempts: retry.maxAttempts)] + self.monitors + observers
         var resumeData = resumeData
         var encoded: Data?
+        // An upload's multipart form, written once for every attempt; deleted when the call ends.
+        var multipartFile: URL?
+        defer { if let multipartFile { FileUtils.discard(multipartFile) } }
         let clock = ContinuousClock()
         let start = clock.now
         var attempts: [EndpointContext.Attempt] = []
@@ -93,7 +97,7 @@ extension Call {
             var status: Int?
 
             do throws(APIError<Failure>) {
-                var request = try makeRequest(accept: accept, contentType: content?.contentType)
+                var request = try makeRequest(accept: accept, contentType: content?.contentType, headers: headers)
                 var payload: Payload?
                 if let content {
                     guard route.body == nil else { throw .conflictingUploadData }
@@ -101,6 +105,7 @@ extension Call {
                     if resumeData == nil {
                         switch content {
                         case .file(let url): payload = .file(url)
+                        case .body(.multipart(let form)): payload = .file(try await write(form, once: &multipartFile))
                         case .body(let body): payload = .data(try await encode(body, once: &encoded))
                         }
                     }
@@ -138,7 +143,8 @@ extension Call {
 
     // MARK: - Steps
 
-    func makeRequest(accept: ContentType? = nil, contentType: ContentType? = nil) throws(APIError<Failure>) -> URLRequest {
+    /// `extra` headers are the call's own (e.g. `Last-Event-ID`); they win over the route's.
+    func makeRequest(accept: ContentType? = nil, contentType: ContentType? = nil, headers extra: [String: String] = [:]) throws(APIError<Failure>) -> URLRequest {
         if let missingValue = route.missingValue {
             throw .missingValue(missingValue)
         }
@@ -149,7 +155,7 @@ extension Call {
         var request = URLRequest(url: url)
         request.httpMethod = route.method.rawValue
 
-        var headers = route.allHeaders
+        var headers = route.allHeaders.merging(extra) { _, extra in extra }
         if let contentType { headers = contentType.header.merging(headers) { _, route in route } }
         if let accept, headers["Accept"] == nil {
             headers["Accept"] = accept.value
@@ -165,6 +171,20 @@ extension Call {
         let data = try await encode(body)
         encoded = data
         return data
+    }
+
+    private func write(_ form: MultipartForm, once file: inout URL?) async throws(APIError<Failure>) -> URL {
+        if let file { return file }
+        let url = FileUtils.temporaryLocation("multipart")
+        file = url
+        try await Self.write(form, to: url)
+        return url
+    }
+
+    /// `@concurrent` keeps the file copies off the caller's actor.
+    @concurrent
+    private static func write(_ form: MultipartForm, to url: URL) async throws(APIError<Failure>) {
+        do { try form.write(to: url) } catch { throw .storage(error) }
     }
 
     /// `@concurrent` keeps encoding and multipart file reads off the caller's actor.

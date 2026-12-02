@@ -190,7 +190,16 @@ struct ErrorModelTests {
         let error: APIError<Void> = .connection(.sendFailed(URLError(.networkConnectionLost)))
         #expect(error == .sendFailed)
         #expect(error.id == 26)
-        #expect(!error.isRetryable(for: .get))
+    }
+
+    /// Only an opening's `onOpen` sends go through the attempt loop: a transient failure there
+    /// is retried like the handshake; the app's own sends are never retried.
+    @Test
+    func anOpeningSendIsRetriedOnlyWhenTransient() {
+        let lost: APIError<Void> = .connection(.sendFailed(URLError(.networkConnectionLost)))
+        let other: APIError<Void> = .connection(.sendFailed(URLError(.badURL)))
+        #expect(lost.isRetryable(for: .get))
+        #expect(!other.isRetryable(for: .get))
     }
 }
 

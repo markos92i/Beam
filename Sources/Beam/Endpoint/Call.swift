@@ -79,21 +79,12 @@ struct Call<Success: Sendable, Failure: Sendable>: Sendable {
     func stream() async throws(APIError<Failure>) -> ByteStream<Success> {
         var bytes: URLSession.AsyncBytes?
         return try await perform(.stream, accept: endpoint.responseBody.accept) { request, _ throws(APIError<Failure>) in
-            let (stream, response) = try await transport { () throws(TransportError) in try await client.bytes(for: request) }
-            bytes = stream
-            guard response.httpStatus.succeeds(for: .stream) else {
-                // Read the error body so interceptors and validation can see it.
-                let body = await Self.collect(stream, limit: HTTPErrorBody<Void>.limit)
-                stream.task.cancel()
-                return Response(http: response, body: .data(body))
-            }
-            return Response(http: response, body: .stream)
+            let opened = try await openStream(request)
+            bytes = opened.bytes
+            return opened.response
         } output: { [elements = ElementDecoder(endpoint.responseBody, json: config.json, log: log, id: id)] response throws(APIError<Failure>) in
             guard let bytes else { throw .coding(.typeMismatch) }
-            let task = bytes.task
-            return ByteStream<Success>(bytes: bytes, response: response.http, elements: elements) {
-                task.cancel()
-            }
+            return ByteStream<Success>(source: .live(bytes), response: response.http, elements: elements)
         }
     }
 }
@@ -156,6 +147,17 @@ extension Call {
         } catch {
             throw .storage(error)
         }
+    }
+
+    /// One attempt of a stream: its bytes, and on an error status the body interceptors and validation see.
+    func openStream(_ request: URLRequest) async throws(APIError<Failure>) -> (bytes: URLSession.AsyncBytes, response: Response) {
+        let (stream, response) = try await transport { () throws(TransportError) in try await client.bytes(for: request) }
+        guard response.httpStatus.succeeds(for: .stream) else {
+            let body = await Self.collect(stream, limit: HTTPErrorBody<Void>.limit)
+            stream.task.cancel()
+            return (stream, Response(http: response, body: .data(body)))
+        }
+        return (stream, Response(http: response, body: .stream))
     }
 
     private static func collect(_ bytes: URLSession.AsyncBytes, limit: Int) async -> Data {

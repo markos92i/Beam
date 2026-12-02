@@ -92,6 +92,22 @@ struct TokenAuthStateMachineTests {
         #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer valid_token")
     }
 
+    /// An Authorization already on the request (route headers, an interceptor) is replaced,
+    /// not joined with a comma: the server would read a stale token.
+    @Test("authenticate replaces an existing Authorization header")
+    func authenticateReplacesAnExistingAuthorization() async throws {
+        let auth = TokenAuth(name: "Test") { () async throws(AuthError) -> TokenAuth.Token in
+            throw AuthError.failedToRefreshToken
+        }
+        await auth.set(token: .init(value: "valid_token", expiresIn: 3600))
+
+        var request = URLRequest(url: URL(string: "https://test.com")!)
+        request.setValue("Bearer stale_token", forHTTPHeaderField: "Authorization")
+        try await auth.authenticate(request: &request)
+
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer valid_token")
+    }
+
     @Test("authenticate triggers refresh when token expired")
     func authenticateRefreshesExpiredToken() async throws {
         let refreshCalled = AtomicFlag()

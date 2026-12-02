@@ -58,8 +58,14 @@ extension APIRequest {
                 : basePath + path
         }
 
-        let allItems = (urlComponents.queryItems ?? []) + query
-        urlComponents.queryItems = allItems.isEmpty ? nil : allItems
+        // The host's own query is kept as written: decoding and re-encoding it would turn a
+        // signed URL's `%2B` into `+`, which servers read as a space.
+        if !query.isEmpty {
+            var added = URLComponents()
+            added.queryItems = query
+            let parts = [urlComponents.percentEncodedQuery, added.percentEncodedQuery].compactMap { $0 }.filter { !$0.isEmpty }
+            urlComponents.percentEncodedQuery = parts.joined(separator: "&")
+        }
 
         return urlComponents.url
     }

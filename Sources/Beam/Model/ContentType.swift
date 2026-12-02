@@ -95,6 +95,8 @@ extension ContentType {
     public static let pdf: ContentType = "application/pdf"
     public static let data: ContentType = "application/octet-stream"
     public static let urlEncoded: ContentType = "application/x-www-form-urlencoded"
+    /// Server-Sent Events.
+    public static let eventStream: ContentType = "text/event-stream"
 
     public static func multipart(boundary: String) -> ContentType {
         ContentType(rawHeader: "multipart/form-data; boundary=\(boundary)")

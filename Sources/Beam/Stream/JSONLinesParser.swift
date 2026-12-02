@@ -12,7 +12,7 @@ import Foundation
 
 extension ByteStream {
     /// Decodes each non-empty line as an `Element` (NDJSON / JSON Lines).
-    public func jsonLines() -> some AsyncSequence<Element, APIError<Never>> {
-        LineSequence.jsonLines(lines, elements: elements)
+    public func jsonLines() -> some AsyncSequence<Element, APIError<Void>> {
+        JSONLineSequence(lines: LineSequence(bytes: ByteSequence(source: source), keepingEmpty: false), elements: elements)
     }
 }

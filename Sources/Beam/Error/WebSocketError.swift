@@ -54,8 +54,11 @@ public enum WebSocketError: Error, LoggableError {
         }
     }
 
-    /// Whether a failed handshake is worth repeating.
+    /// Whether a failed opening is worth repeating: the handshake, or sending the `onOpen` messages.
     var isRetryable: Bool {
-        if case .network(let error) = self { error.isTransient } else { false }
+        switch self {
+        case .network(let error), .sendFailed(let error): error.isTransient
+        default: false
+        }
     }
 }

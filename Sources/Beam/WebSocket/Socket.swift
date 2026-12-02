@@ -170,21 +170,31 @@ actor Socket {
     // MARK: - Send
 
     func send(data: Data) async throws(WebSocketError) {
-        try await send(.data(data), type: "binary", logged: data)
+        try await send(.data(data))
     }
 
     func send(text: String) async throws(WebSocketError) {
-        try await send(.string(text), type: "text", logged: Data(text.utf8))
+        try await send(.string(text))
     }
 
-    private func send(_ message: URLSessionWebSocketTask.Message, type: String, logged body: Data) async throws(WebSocketError) {
+    private func send(_ message: URLSessionWebSocketTask.Message) async throws(WebSocketError) {
         guard let task, task.state == .running else { throw .notConnected }
+        try await Self.send(message, on: task, log: log, id: id)
+    }
+
+    /// Also used to send the `onOpen` messages, before the connection is served.
+    static func send(_ message: URLSessionWebSocketTask.Message, on task: URLSessionWebSocketTask, log: BeamLogger, id: String) async throws(WebSocketError) {
         do {
             try await task.send(message)
         } catch {
             throw .sendFailed(URLError(bridging: error))
         }
-        log.log(.wsSend(id: id, type: type, body: .data(body)))
+        let (type, body): (String, LogEvent.Body) = switch message {
+        case .string(let text): ("text", .data(Data(text.utf8)))
+        case .data(let data): ("binary", .data(data))
+        @unknown default: ("unknown", .none)
+        }
+        log.log(.wsSend(id: id, type: type, body: body))
     }
 
     // MARK: - Close

@@ -31,6 +31,12 @@ enum MacroDiagnostic: DiagnosticMessage {
     case contentNotAllowed(ContentlessMethod)
     case bodyWithFile
     case uploadWithoutContent
+    case pathWithURL
+    case repeatedOnOpen
+    case methodWithoutRoute(String)
+    case notARoute
+    case routeNotAsync
+    case untypedThrows
     case pingOutOfRange(String)
     case invalidMessageSize
     case unusedSocketConfig
@@ -62,6 +68,18 @@ enum MacroDiagnostic: DiagnosticMessage {
             "An upload route uploads its body or its file, not both: one of them would be dropped. Declare one route with `body` and another with `url`"
         case .uploadWithoutContent:
             "An upload route needs something to upload: a `body` parameter or the `url` of a file"
+        case .pathWithURL:
+            "A `url` parameter is the whole request URL, so the route path would be dropped: remove the path, or give the parameter another label"
+        case .repeatedOnOpen:
+            "A WebSocket route takes one `onOpen` parameter: pass several messages as an array, sent in order"
+        case .methodWithoutRoute(let name):
+            "'\(name)' has no route (@Get, @Post, @Put, @Patch, @Delete, @Head, @Options, @Trace or @Socket), so the client can't implement it: add one, or move the method to an extension of the protocol"
+        case .notARoute:
+            "An @API protocol can only declare route methods: the client can't implement properties, subscripts or initializers. Move it to an extension of the protocol"
+        case .routeNotAsync:
+            "A route method must be 'async': its call goes over the network"
+        case .untypedThrows:
+            "A route method must declare its error type: write 'throws(APIError<Void>)', or 'throws(APIError<ErrorDto>)' to decode error bodies"
         case .pingOutOfRange(let ping):
             "'ping: \(ping)' is out of range: URLSession pings between 1 and 300 seconds"
         case .invalidMessageSize:
@@ -83,6 +101,20 @@ enum MacroDiagnostic: DiagnosticMessage {
         default: .error
         }
     }
+}
+
+// MARK: - Fix-its
+
+enum MacroFixIt: String, FixItMessage {
+    case typeTheThrows
+
+    var message: String {
+        switch self {
+        case .typeTheThrows: "Use 'throws(APIError<Void>)'"
+        }
+    }
+
+    var fixItID: MessageID { MessageID(domain: "BeamMacros", id: rawValue) }
 }
 
 // MARK: - Methods without request content

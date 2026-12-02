@@ -24,7 +24,7 @@ struct ElementDecoder<Element: Sendable>: Sendable {
 
     /// `@concurrent` so a main-actor consumer doesn't decode on the main actor.
     @concurrent
-    func decode(_ text: String, what: String) async throws(APIError<Never>) -> Element {
+    func decode(_ text: String, what: String) async throws(APIError<Void>) -> Element {
         do {
             return try decoding.decode(Data(text.utf8), with: json)
         } catch {

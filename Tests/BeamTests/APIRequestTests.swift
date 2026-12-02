@@ -112,6 +112,34 @@ struct APIRequestTests {
         #expect(request.contentHeaders["Content-Type"]?.contains("multipart/form-data") == true)
     }
 
+    // MARK: - Multipart
+
+    /// Some backends expect fields in a given order (e.g. the type before the file).
+    @Test
+    func multipartPartsKeepTheirOrder() throws {
+        let file = URL.temporaryDirectory.appending(path: "multipart-order-\(UUID().uuidString).txt")
+        try Data("content".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let form = MultipartForm(parameters: ["z": "1", "a": "2", "m": "3"], media: [Media(url: file, key: "file")])
+        let body = String(decoding: try form.body, as: UTF8.self)
+        let names = body.components(separatedBy: "form-data; name=\"").dropFirst().map { $0.prefix { $0 != "\"" } }
+        #expect(names == ["z", "a", "m", "file"])
+    }
+
+    /// A quote or line break in a name would end the part's header early.
+    @Test
+    func multipartNamesAreEscapedAsBrowsersDo() throws {
+        let file = URL.temporaryDirectory.appending(path: "my \"cv\"\r\n.txt")
+        try Data("content".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let form = MultipartForm(parameters: ["a\"b": "x"], media: [Media(url: file, key: "f\ny")])
+        let body = String(decoding: try form.body, as: UTF8.self)
+        #expect(body.contains("Content-Disposition: form-data; name=\"a%22b\"\r\n"))
+        #expect(body.contains("Content-Disposition: form-data; name=\"f%0Ay\"; filename=\"my %22cv%22%0D%0A.txt\"\r\n"))
+    }
+
     @Test
     func contentHeadersForRawData() {
         let request = APIRequest(method: .post, host: "https://api.example.com", path: "/raw", body: .data(Data()))

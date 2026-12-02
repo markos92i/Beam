@@ -14,7 +14,7 @@ A networking library for iOS built on Swift macros. `@API` turns a protocol into
 - **Typed errors**: `APIError<ErrorDto>` carries the decoded error body.
 - **Swift concurrency only**: actors, `async/await`, `AsyncStream`; clean under `-strict-concurrency=complete`.
 - **Transfers**: direct calls, cancellable and resumable handles with progress, background transfers that survive the app.
-- **Streaming**: SSE and JSON Lines over `ByteStream`; WebSockets with reconnection.
+- **Streaming**: Server-Sent Events with reconnection (`EventStream`), JSON Lines over `ByteStream`; WebSockets with reconnection.
 - **Auth**: token refresh, request signing, static keys.
 - **Interceptors and monitors**: change requests and responses; observe calls for metrics and crash reports, without credentials.
 - **SSL pinning** through the session's trust policy, foreground and background.
@@ -141,10 +141,12 @@ The task decides the return type:
 | `task: .data` | A decodable type, or nothing (see [Responses and decoding](#responses-and-decoding)) |
 | `task: .upload` | Same as `.data`: the response body |
 | `task: .download` | `URL` of the downloaded file |
-| `task: .bytes` | `ByteStream<Element>` |
+| `task: .bytes` | `EventStream<Element>` (Server-Sent Events) or `ByteStream<Element>` (see [Streaming](#streaming)) |
 | `@Socket` | `WebSocketConnection<Incoming, Outgoing, Failure>` |
 
 The path must be a literal. A path without a leading `/` or with spaces, `<`, `>`, `|`, `\`, `^` or `` ` `` is a warning; string interpolation (`\(…)`) and placeholders that aren't Swift identifiers are errors.
+
+Every member of an `@API` protocol must be a route: a method without a route attribute, a property, a subscript or an initializer is a compile error (the client couldn't implement it; declare helpers in an extension). A route is `async throws(E)`: without `async`, or with a missing or untyped `throws`, it doesn't compile, and an untyped `throws` gets a fix-it to `throws(APIError<Void>)`.
 
 ### Retry policies
 
@@ -251,6 +253,8 @@ let body: HTTPBody = .formURLEncoded([URLQueryItem(name: "grant_type", value: "a
 let body: HTTPBody = .multipart(MultipartForm(parameters: ["title": "CV"], media: [Media(url: fileURL, key: "file")]))
 ```
 
+A `MultipartForm` sends its parameters, then its files, in the order given. In an upload route (`task: .upload`) Beam writes it to a temporary file, copying the files in chunks so a video is never held in memory, uploads that file (on every retry) and deletes it when the call ends. In any other route the form goes in the request body, so it is built in memory.
+
 `.formURLEncoded` sends `application/x-www-form-urlencoded` with percent-encoded values. `.multipart` sends `multipart/form-data; boundary=…`; each `Media` is read from its file, with its MIME type taken from the file extension. A `Content-Type` in the route's headers overrides the body's.
 
 **GET, HEAD and TRACE can't send a body or upload**: RFC 9110 gives that content no defined semantics (or forbids it, in TRACE), and URLSession fails or drops it. Declaring one doesn't compile. DELETE and OPTIONS can carry content.
@@ -356,11 +360,11 @@ let file = try await api.fileTask(id: "42").start()                           //
 try await api.uploadBackgroundTask(body: video).start(id: "video-\(videoID)") // background
 ```
 
-**Upload content.** An upload route uploads either its `body` (encoded in memory, like a [request body](#request-bodies-and-content-types)) or the file at its `url` (streamed from disk). It needs exactly one of them, and the body can't be optional. A file's `Content-Type` isn't inferred: set it with `headers:` or a `header` parameter. A missing or unreadable file fails before sending with `.transport(.file(.readFailed))`, since URLSession would send an empty body. Background uploads write an in-memory body to a temporary file, because background sessions only upload files.
+**Upload content.** An upload route uploads either its `body` (encoded in memory, like a [request body](#request-bodies-and-content-types), except a multipart form, written to a temporary file) or the file at its `url` (streamed from disk). It needs exactly one of them, and the body can't be optional. A file's `Content-Type` isn't inferred: set it with `headers:` or a `header` parameter. A missing or unreadable file fails before sending with `.transport(.file(.readFailed))`, since URLSession would send an empty body. Background uploads write an in-memory body to a temporary file, because background sessions only upload files.
 
 ### Progress
 
-`onProgress` receives the call's `Progress` on the main actor before the transfer starts; a handle exposes it as `progress`. Units are the body's bytes and upload/download handles are marked `kind = .file` with their `fileOperationKind`, so `ProgressView(progress)` shows the system's localized "Uploading files…" and "1,5 MB of 3 MB"; `fractionCompleted` is the share of the transfer. Set `fileTotalCount` to have it say how many files. It is indeterminate while the size is unknown, and restarts on every attempt.
+`onProgress` receives the call's `Progress` on the main actor before the transfer starts; a handle exposes it as `progress`. Read `fractionCompleted`: units are a fixed scale, not bytes. It is indeterminate while the size is unknown, and restarts on every attempt.
 
 ```swift
 let file = try await api.file(id: "42", onProgress: { progress in self.progress = progress })
@@ -457,29 +461,56 @@ Transfers that finished with nobody awaiting them come out of `finished(until:)`
 - `decode(_:json:)` reads `body` as JSON and `decode(using:json:)` with any `BodyDecoder`. Pass the API's JSON settings: route settings don't survive a relaunch. They throw `CodingError`: `.typeMismatch` when there is no body, `.decoding` when it doesn't decode.
 - `remove(_:)` does nothing for a result that wasn't kept. `removeAllFinishedTransfers()` removes every result and its file, e.g. on logout.
 
-## Streaming (ByteStream)
+## Streaming
 
-Declare a `task: .bytes` route returning `ByteStream<Element>`; elements decode like any body (see [Responses and decoding](#responses-and-decoding)), with the route's JSON settings.
+A `task: .bytes` route reads its response as it arrives. The declared type says how: `EventStream<Element>` for Server-Sent Events, `ByteStream<Element>` for anything else. Elements decode like any body (see [Responses and decoding](#responses-and-decoding)), with the route's JSON settings. The method is the route's, as always.
+
+Opening the stream is a call like any other (interceptors, auth, retries, monitors), and its status is validated before the stream is returned. Iterating fails with `APIError<Void>`: the route's error type isn't part of the stream's type. Decoding failures are logged; monitors don't see them, because the call already succeeded.
+
+### Server-Sent Events (EventStream)
+
+```swift
+@Get("/feed", task: .bytes, retry: .resilient)
+func feed(query room: String) async throws(APIError<ErrorDto>) -> EventStream<Tick>
+
+let events = try await FeedAPIClient().feed(room: "a")
+do {
+    for try await tick in events { show(tick) }
+} catch {
+    show(error)   // a reconnection that failed: status and rawBody, no decoded body
+}
+```
+
+It follows the EventSource rules ([WHATWG HTML §9.2](https://html.spec.whatwg.org/multipage/server-sent-events.html)):
+
+- The request has `Accept: text/event-stream`; a response of another `Content-Type` fails with `.typeMismatch`.
+- When the connection drops or the server closes it, Beam reconnects with the route's `retry:` policy and sends `Last-Event-ID` with the last `id:` received. The server's `retry:` replaces the policy's delay; the policy still caps the attempts, which start over whenever an event arrives.
+- What is retried follows the method, as for any call: GET, PUT and DELETE reconnect; a POST or PATCH that ended is done, and one that dropped fails, so it isn't sent twice (e.g. an LLM completion).
+- It ends when the server answers 204, when the attempts run out, or when the consumer stops iterating or calls `cancel()` (no error then).
+- An event that can't be decoded is skipped and logged, like a WebSocket message: one bad event doesn't end a stream meant to last. A `ByteStream` fails instead, since its single response would be incomplete.
+- `EventStream<SSEvent>` gives the events undecoded: `event`, `data`, `id`, `retry`.
+
+### Other streams (ByteStream)
 
 ```swift
 @Post("/completions", task: .bytes)
 func complete(body request: CompletionRequest) async throws(APIError<ErrorDto>) -> ByteStream<CompletionChunk>
 ```
 
+One response, without reconnection:
+
 | Read | Yields |
 |---|---|
-| `sseEvents()` | Each Server-Sent Event's data decoded as `Element`; events without data are skipped |
-| `sseRawEvents()` | `SSEvent` undecoded: `event`, `data`, `id`, `retry` |
 | `jsonLines()` | Each non-empty line decoded as `Element` (NDJSON) |
-| `lines` / `allLines` | Text lines; `allLines` keeps the empty ones |
-| `bytes` | The raw `URLSession.AsyncBytes`, with URLSession's untyped errors |
+| `lines` | Non-empty text lines; a line ends with CRLF, LF or a lone CR |
+| `bytes` | The body's bytes as they arrive |
 
-Opening the stream is a call like any other (interceptors, auth, retries, monitors), and its status is validated before the stream is returned. So iterating fails with `APIError<Never>`: `.cancelled` after `stream.cancel()`, `.transport` when the connection drops, and `.coding` when an element can't be decoded. Decoding failures are logged; monitors don't see them, because the call already succeeded.
+It fails with `.cancelled` after `stream.cancel()`, `.transport` when the connection drops, and `.coding` when an element can't be decoded.
 
 ```swift
 let stream = try await CompletionsAPIClient().complete(body: request)
 do {
-    for try await chunk in stream.sseEvents() { text += chunk.delta }
+    for try await chunk in stream.jsonLines() { text += chunk.delta }
 } catch {
     guard error != .cancelled else { return }
     show(error)
@@ -541,7 +572,46 @@ When an open connection drops, Beam re-establishes it with `SocketConfig.reconne
 | Close 1002, 1003, 1007–1010; message over the limit | Ends with `.connection(…)`, not retried |
 | Close 4000–4999 (application codes) | Ends, unless listed in `reconnectsOn` |
 
-The reconnection budget starts over once a connection delivered a message or lasted the handshake `timeout`; a server that accepts and closes at once runs out of attempts. Reconnecting when the app returns to the foreground or the network comes back is up to the app (`scenePhase`, `NWPathMonitor`): connect again.
+The reconnection budget starts over once a connection delivered a message or lasted the handshake `timeout`; a server that accepts and closes at once runs out of attempts.
+
+**Without network.** By default a handshake without network fails at once, so `.resilient` spends its attempts in a few seconds and gives up. To wait for the network instead, give the socket a session with `waitsForConnectivity`: URLSession then holds the handshake until there is a route (verified with WebSocket tasks, like data tasks), the attempt isn't spent, and the state stays `.reconnecting` meanwhile. It also makes the first connection wait. It applies to every task of the session, so use one of its own for sockets:
+
+```swift
+static let sockets = Session(trustPolicy: pinning) { $0.waitsForConnectivity = true }
+
+@API(host: "wss://ws.example.com", session: URLSessions.sockets)
+```
+
+**Background and foreground** are up to the app: iOS may close a suspended app's connections, so close the socket when the app leaves the foreground and connect again when it returns. Tie the connection to a task that restarts with the scene phase; cancelling it ends the iteration, which closes the socket, and `onOpen` subscribes again on the new connection (from the last event, if the backend supports it):
+
+```swift
+// View
+.task(id: scenePhase == .active) {
+    guard scenePhase == .active else { return }
+    await viewModel.listen()
+}
+
+// ViewModel
+func listen() async {
+    do {
+        let connection = try await api.feed(onOpen: Subscribe(since: lastEventID))
+        for try await tick in connection.messages { apply(tick) }
+    } catch {
+        show(error)
+    }
+}
+```
+
+### Messages sent on opening
+
+An `onOpen` parameter is sent after every handshake, before any message is read: what a reconnection must repeat, such as a subscription. It takes one `Outgoing`, an array sent in order, or an optional that sends nothing when `nil`, encoded as `send(_:)` does. Sending it is part of opening: a failure is a failed attempt, retried like a handshake. WebSocket itself defines no opening messages, so waiting for a reply between them (e.g. graphql-ws's `connection_ack`) is up to the app.
+
+```swift
+@Socket("/feed")
+func feed(onOpen subscribe: Subscribe) async throws(APIError<ErrorDto>) -> WebSocketConnection<Tick, Subscribe, ErrorDto>
+```
+
+By hand: `endpoint.connect(onOpen: [subscribe])`.
 
 ### `SocketConfig`
 
@@ -808,13 +878,22 @@ await viewModel.load(userId: 42)   // viewModel.user?.name == "Test"
 
 - Closures are named `on<Name>`. Overloaded routes add the first parameter's label: `onItemId` and `onItemCode` for `item(id:)` and `item(code:)`, with a number when that still collides.
 - A closure receives the route's parameters and skips interceptors, auth and monitors.
-- Data, upload, download and WebSocket routes are mockable. One closure answers every way of calling the route: the direct call, `<route>Task(…)` and `<route>BackgroundTask(…)`. If the route has a `resumeFrom` parameter, the closure gets the resume data passed to `start(resumeFrom:)`, or empty data without it.
+- Every route is mockable. For data, upload and download routes, one closure answers every way of calling the route: the direct call, `<route>Task(…)` and `<route>BackgroundTask(…)`. If the route has a `resumeFrom` parameter, the closure gets the resume data passed to `start(resumeFrom:)`, or empty data without it.
 - A mocked call is cancelled like a real one: `cancel()` or cancelling the calling task makes it throw `.cancelled`.
-- WebSocket routes answer with `WebSocketConnection.mock(_:failure:protocol:onSend:)`: it yields the given messages, stays open until `disconnect()` (or ends with `failure`), and hands what the app sends to `onSend`:
+- WebSocket routes answer with `WebSocketConnection.mock(_:failure:protocol:onSend:onFrame:)`: it yields the given messages, stays open until `disconnect()` (or ends with `failure`), and hands what `send(_:)` sends to `onSend` and what `send(data:)` / `send(text:)` send to `onFrame`:
   ```swift
   api.onJoin = { roomId in .mock([.joined(roomId)]) { command in sent.append(command) } }
   ```
-- Byte stream routes have no closure: a test can't build a `ByteStream`. Inject a session instead with `UsersAPIClient(session:)`, which also serves tests and previews of any route.
+  Pass an `AsyncSequence` (e.g. an `AsyncStream`) instead of an array for messages that arrive while it's open.
+- Event stream routes answer with `EventStream.mock(_:failure:)`: it yields the given elements, then ends or fails with `failure`:
+  ```swift
+  api.onFeed = { _ in .mock([Tick(price: 1), Tick(price: 2)]) }
+  ```
+- Byte stream routes answer with `ByteStream.mock(_:failure:json:)`: it yields the given body, then ends or fails with `failure`, and decodes its elements like a `Decodable` route (pass `decoding:` for other types):
+  ```swift
+  api.onComplete = { _ in .mock(Data((#"{"delta":"Hi"}"# + "\n").utf8)) }
+  ```
+- To go through the network stack instead (interceptors, auth, monitors), inject a session with `UsersAPIClient(session:)`, which also serves tests and previews of any route.
 
 ## Using Endpoint by hand
 
@@ -842,7 +921,7 @@ let file = try await Endpoint<URL, ErrorDto>(api, request: api.request(.get, url
 | `stream()`, `connect(socket:)` | Byte stream and WebSocket |
 | `mocking(_:)` | The same endpoint answered by a mock; `nil` restores the network |
 
-`download` and the download handles exist on `Endpoint<URL, Failure>` and return the file. Uploads take an `UploadContent`: `.body(HTTPBody)` encoded in memory (e.g. `.body(.multipart(form))`), or `.file(URL)` streamed from disk. Upload requests carry no body of their own: one fails with `APIError.conflictingUploadData`.
+`download` and the download handles exist on `Endpoint<URL, Failure>` and return the file. Uploads take an `UploadContent`: `.body(HTTPBody)` encoded in memory (`.body(.multipart(form))` goes to a temporary file), or `.file(URL)` streamed from disk. Upload requests carry no body of their own: one fails with `APIError.conflictingUploadData`.
 
 ```swift
 let endpoint = Endpoint<UserDto, ErrorDto>(api, request: request)
@@ -858,7 +937,7 @@ Beam/
 ├── Transport/     Client, Session (foreground and background), SessionDelegate, finished transfers, trust policy
 ├── Handle/        UploadTask, DownloadTask, BackgroundUploadTask, BackgroundDownloadTask
 ├── WebSocket/     Socket, WebSocketConnection, handshake, connection state
-├── Stream/        ByteStream, ThrowingStream, SSE and JSON Lines parsing
+├── Stream/        EventStream, ByteStream, ThrowingStream, SSE and JSON Lines parsing
 ├── Interceptor/   Interceptor, InterceptorError, EndpointContext, built-in interceptors
 ├── Monitor/       Monitor, EndpointFailure, ErrorReport, ClosureMonitor
 ├── Auth/          AuthProtocol, TokenAuth, SignedAuth, StaticAuth

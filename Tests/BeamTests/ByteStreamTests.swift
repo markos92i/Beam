@@ -22,15 +22,9 @@ struct FeedEvent: Codable, Sendable, Equatable {
 
 // MARK: - Test Helpers
 
-/// A line stream from a multi-line string (simulates a streaming source), ending
-/// with `failure` when given.
-func mockLines(_ text: String, failingWith failure: APIError<Never>? = nil) -> ThrowingStream<String, APIError<Never>> {
-    let (stream, continuation) = ThrowingStream<String, APIError<Never>>.makeStream()
-    for line in text.components(separatedBy: "\n") {
-        continuation.yield(line)
-    }
-    continuation.finish(throwing: failure)
-    return stream
+/// A stream whose body is `text`, each of its lines ended, then ending with `failure` when given.
+func mockStream<Element: Decodable & Sendable>(_ text: String, failingWith failure: APIError<Void>? = nil) -> ByteStream<Element> {
+    .mock(Data((text + "\n").utf8), failure: failure)
 }
 
 // MARK: - SSE Parser Unit Tests
@@ -83,7 +77,7 @@ struct SSEParserTests {
 
         let event = buffer.feed(line: "")
         #expect(event?.id == "42")
-        #expect(event?.retry == 3000)
+        #expect(event?.retry == .seconds(3))
         #expect(event?.data == "payload")
     }
 
@@ -119,8 +113,58 @@ struct SSEParserTests {
         var buffer = SSEBuffer()
 
         _ = buffer.feed(line: "data")
+        // Its data is empty, so it isn't dispatched (WHATWG: "If the data buffer is an empty string… return").
+        #expect(buffer.feed(line: "") == nil)
+
+        _ = buffer.feed(line: "data")
+        _ = buffer.feed(line: "data")
+        #expect(buffer.feed(line: "")?.data == "\n")
+    }
+
+    @Test("The last event ID is kept until the server sends another")
+    func lastEventIDIsKept() {
+        var buffer = SSEBuffer()
+
+        _ = buffer.feed(line: "id: 7")
+        _ = buffer.feed(line: "data: a")
+        #expect(buffer.feed(line: "")?.id == "7")
+
+        _ = buffer.feed(line: "data: b")
+        #expect(buffer.feed(line: "")?.id == "7")
+
+        // An id alone updates it, without dispatching; an empty one clears it.
+        _ = buffer.feed(line: "id: 8")
+        #expect(buffer.feed(line: "") == nil)
+        _ = buffer.feed(line: "data: c")
+        #expect(buffer.feed(line: "")?.id == "8")
+
+        _ = buffer.feed(line: "id")
+        _ = buffer.feed(line: "data: d")
+        #expect(buffer.feed(line: "")?.id == nil)
+    }
+
+    @Test("Ignores an id with NULL and a retry that isn't only digits")
+    func invalidIdAndRetryAreIgnored() {
+        var buffer = SSEBuffer()
+
+        _ = buffer.feed(line: "id: 1")
+        _ = buffer.feed(line: "id: 2\u{0}")
+        for retry in ["-5", "+5", "5 ", "5s", "", "1.5"] { _ = buffer.feed(line: "retry:\(retry)") }
+        _ = buffer.feed(line: "data: x")
         let event = buffer.feed(line: "")
-        #expect(event?.data == "")
+        #expect(event?.id == "1")
+        #expect(event?.retry == nil)
+    }
+
+    @Test("Strips a leading byte order mark and treats an empty event type as message")
+    func bomAndEmptyEventType() {
+        var buffer = SSEBuffer()
+
+        _ = buffer.feed(line: "\u{FEFF}data: first")
+        _ = buffer.feed(line: "event:")
+        let event = buffer.feed(line: "")
+        #expect(event?.data == "first")
+        #expect(event?.event == "message")
     }
 
     @Test("Resets state between events")
@@ -138,7 +182,56 @@ struct SSEParserTests {
         #expect(first?.event == "custom")
         #expect(first?.id == "1")
         #expect(second?.event == "message")
-        #expect(second?.id == nil)
+        // The last event ID is not reset between events.
+        #expect(second?.id == "1")
+    }
+}
+
+// MARK: - Line endings
+
+@Suite("ByteStream lines")
+struct ByteStreamLineTests {
+    private func lines(of text: String, keepingEmpty: Bool) async throws -> [String] {
+        let stream = ByteStream<String>.mock(Data(text.utf8))
+        var lines: [String] = []
+        if keepingEmpty {
+            for try await line in LineSequence(bytes: ByteSequence(source: stream.source), keepingEmpty: true) { lines.append(line) }
+        } else {
+            for try await line in stream.lines { lines.append(line) }
+        }
+        return lines
+    }
+
+    @Test
+    func aMockYieldsItsBytesThenItsFailure() async {
+        let stream = ByteStream<String>.mock(Data("ab".utf8), failure: APIError(TransportError.network(URLError(.networkConnectionLost))))
+        var bytes: [UInt8] = []
+        do {
+            for try await byte in stream.bytes { bytes.append(byte) }
+            Issue.record("Expected the stream's failure")
+        } catch {
+            #expect(error == .noConnection)
+        }
+        #expect(bytes == Array("ab".utf8))
+    }
+
+    @Test
+    func cancellingAMockEndsItsIteration() async {
+        let stream = ByteStream<String>.mock(Data("a\nb\n".utf8))
+        await stream.cancel()
+        do {
+            for try await _ in stream.lines {}
+            Issue.record("Expected .cancelled")
+        } catch {
+            #expect(error == .cancelled)
+        }
+    }
+
+    /// SSE lines end with CRLF, LF or a lone CR (WHATWG HTML §9.2.6).
+    @Test
+    func aLineEndsWithCRLFLFOrALoneCR() async throws {
+        #expect(try await lines(of: "a\r\nb\nc\rd\r\n\r\ne\r\r", keepingEmpty: true) == ["a", "b", "c", "d", "", "e", ""])
+        #expect(try await lines(of: "a\r\n\r\nb\r\rc", keepingEmpty: false) == ["a", "b", "c"])
     }
 }
 
@@ -149,14 +242,14 @@ struct JSONLinesDecoderTests {
 
     @Test("Decodes NDJSON lines")
     func decodesNDJSON() async throws {
-        let lines = mockLines("""
+        let lines: ByteStream<FeedEvent> = mockStream("""
         {"id":1,"message":"hello"}
         {"id":2,"message":"world"}
         {"id":3,"message":"end"}
         """)
 
         var items: [FeedEvent] = []
-        for try await item in LineSequence<FeedEvent, Void>.jsonLines(lines, elements: ElementDecoder(.json, json: .default)) {
+        for try await item in lines.jsonLines() {
             items.append(item)
         }
 
@@ -168,7 +261,7 @@ struct JSONLinesDecoderTests {
 
     @Test("Skips blank lines")
     func skipsBlankLines() async throws {
-        let lines = mockLines("""
+        let lines: ByteStream<FeedEvent> = mockStream("""
         {"id":1,"message":"a"}
 
         {"id":2,"message":"b"}
@@ -176,7 +269,7 @@ struct JSONLinesDecoderTests {
         """)
 
         var items: [FeedEvent] = []
-        for try await item in LineSequence<FeedEvent, Void>.jsonLines(lines, elements: ElementDecoder(.json, json: .default)) {
+        for try await item in lines.jsonLines() {
             items.append(item)
         }
 
@@ -185,10 +278,10 @@ struct JSONLinesDecoderTests {
 
     @Test("Throws on invalid JSON")
     func throwsOnInvalidJSON() async {
-        let lines = mockLines("not valid json")
+        let lines: ByteStream<FeedEvent> = mockStream("not valid json")
 
         do {
-            for try await _ in LineSequence<FeedEvent, Void>.jsonLines(lines, elements: ElementDecoder(.json, json: .default)) {}
+            for try await _ in lines.jsonLines() {}
             Issue.record("Expected decoding error")
         } catch {
             #expect(error == .decode)
@@ -197,109 +290,16 @@ struct JSONLinesDecoderTests {
 
     @Test("A failure of the line stream surfaces typed, after the lines before it")
     func lineStreamFailureSurfacesTyped() async {
-        let lines = mockLines(#"{"id":1,"message":"a"}"#, failingWith: APIError(TransportError.network(URLError(.networkConnectionLost))))
+        let lines: ByteStream<FeedEvent> = mockStream(#"{"id":1,"message":"a"}"#, failingWith: APIError(TransportError.network(URLError(.networkConnectionLost))))
 
         var received: [FeedEvent] = []
         do {
-            for try await item in LineSequence<FeedEvent, Void>.jsonLines(lines, elements: ElementDecoder(.json, json: .default)) { received.append(item) }
+            for try await item in lines.jsonLines() { received.append(item) }
             Issue.record("Expected the stream's failure")
         } catch {
             #expect(error == .noConnection)
         }
         #expect(received.count == 1)
-    }
-}
-
-// MARK: - SSE Decoder Stream Tests
-
-@Suite("SSE Decoder Stream")
-struct SSEDecoderStreamTests {
-
-    @Test("Decodes typed SSE events")
-    func decodesTypedEvents() async throws {
-        let lines = mockLines("""
-        event: message
-        data: {"delta":"Hello"}
-
-        event: message
-        data: {"delta":" World"}
-
-        """)
-
-        var chunks: [ChatChunk] = []
-        for try await chunk in LineSequence<ChatChunk, SSEBuffer>.sseEvents(lines, elements: ElementDecoder(.json, json: .default)) {
-            chunks.append(chunk)
-        }
-
-        #expect(chunks.count == 2)
-        #expect(chunks[0] == ChatChunk(delta: "Hello"))
-        #expect(chunks[1] == ChatChunk(delta: " World"))
-    }
-
-    @Test("Parses raw SSE events")
-    func parsesRawEvents() async throws {
-        let lines = mockLines("""
-        event: start
-        data: begin
-
-        event: delta
-        data: content
-        id: 5
-
-        event: done
-        data: end
-
-        """)
-
-        var events: [SSEvent] = []
-        for try await event in LineSequence.sseRawEvents(lines) {
-            events.append(event)
-        }
-
-        #expect(events.count == 3)
-        #expect(events[0].event == "start")
-        #expect(events[0].data == "begin")
-        #expect(events[1].event == "delta")
-        #expect(events[1].data == "content")
-        #expect(events[1].id == "5")
-        #expect(events[2].event == "done")
-        #expect(events[2].data == "end")
-    }
-
-    @Test("Skips SSE events with empty data")
-    func skipsEmptyDataEvents() async throws {
-        let lines = mockLines("""
-        event: ping
-
-        data: real
-
-        """)
-
-        var events: [SSEvent] = []
-        for try await event in LineSequence.sseRawEvents(lines) {
-            events.append(event)
-        }
-
-        // The "ping" event has no data field → no event emitted
-        #expect(events.count == 1)
-        #expect(events[0].data == "real")
-    }
-
-    @Test("Handles multi-line data in stream")
-    func multiLineDataStream() async throws {
-        let lines = mockLines("""
-        data: {"delta":"line1",
-        data: "more":"line2"}
-
-        """)
-
-        var events: [SSEvent] = []
-        for try await event in LineSequence.sseRawEvents(lines) {
-            events.append(event)
-        }
-
-        #expect(events.count == 1)
-        #expect(events[0].data == "{\"delta\":\"line1\",\n\"more\":\"line2\"}")
     }
 }
 

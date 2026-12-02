@@ -136,4 +136,64 @@ struct UploadBodyTests {
         #expect(report.withLock { $0 } != nil)
         #expect(report.withLock { $0?.info["RequestBody"] } == nil)
     }
+
+    // MARK: - Multipart
+
+    private static func form() throws -> (MultipartForm, cleanup: () -> Void) {
+        let file = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).mp4")
+        // Larger than a chunk, so the copy takes several reads.
+        try Data((0..<(3 << 20)).map { UInt8($0 % 251) }).write(to: file)
+        let form = MultipartForm(parameters: ["documentType": "video"], media: [Media(url: file, key: "file")])
+        return (form, { try? FileManager.default.removeItem(at: file) })
+    }
+
+    /// A video isn't held in memory: the form goes to a temporary file, deleted when the call ends.
+    @Test
+    func anUploadsMultipartFormIsUploadedFromAFile() async throws {
+        let (form, cleanup) = try Self.form()
+        defer { cleanup() }
+        let session = Self.session()
+        _ = try await Self.endpoint(session).upload(.body(.multipart(form)))
+
+        let files = await session.recordedFiles
+        #expect(files.count == 1)
+        #expect(files.first?.contents == (try form.body))
+        #expect(await session.recordedUploads.isEmpty)
+        #expect(await session.recordedRequests.last?.value(forHTTPHeaderField: "Content-Type") == form.header["Content-Type"])
+        #expect(files.first.map { FileManager.default.fileExists(atPath: $0.url.path(percentEncoded: false)) } == false)
+    }
+
+    /// Written once for the call: a retry uploads the same file.
+    @Test
+    func aRetriedMultipartUploadReusesItsFile() async throws {
+        let (form, cleanup) = try Self.form()
+        defer { cleanup() }
+        let attempts = Mutex(0)
+        let session = MockSession({ (request) throws(URLError) in
+            let attempt = attempts.withLock { $0 += 1; return $0 }
+            return (json(ResponseMock(id: "ok", value: 1)), HTTPURLResponse(url: request.url!, statusCode: attempt == 1 ? 503 : 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let endpoint = Endpoint<ResponseMock, Void>(
+            session: session,
+            config: RequestConfig(retry: .linear(delay: .zero, maxAttempts: 1)),
+            api: APIRequest(method: .put, host: "https://base-url.com", path: "/upload")
+        )
+        _ = try await endpoint.upload(.body(.multipart(form)))
+
+        let files = await session.recordedFiles
+        #expect(files.count == 2)
+        #expect(Set(files.map(\.url)).count == 1)
+        #expect(files.allSatisfy { $0.contents == (try? form.body) })
+    }
+
+    /// A data call sends the form in the request: `httpBody` needs it in memory.
+    @Test
+    func aDataCallsMultipartFormStaysInTheRequest() async throws {
+        let (form, cleanup) = try Self.form()
+        defer { cleanup() }
+        let session = Self.session()
+        _ = try await Self.endpoint(session, body: .multipart(form)).data()
+        #expect(await session.recordedRequests.last?.httpBody == (try form.body))
+        #expect(await session.recordedFiles.isEmpty)
+    }
 }

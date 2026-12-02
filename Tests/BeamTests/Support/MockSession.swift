@@ -36,6 +36,8 @@ actor MockSession: SessionProtocol {
     private(set) var recordedRequests: [URLRequest] = []
     /// The data each in-memory upload sent, in order.
     private(set) var recordedUploads: [Data] = []
+    /// The files uploaded with `upload(for:fromFile:)` and their contents when uploaded.
+    private(set) var recordedFiles: [(url: URL, contents: Data?)] = []
 
     private let dataHandler: DataHandler?
     private let uploadResumeHandler: UploadResumeHandler?
@@ -141,6 +143,7 @@ actor MockSession: SessionProtocol {
 
     func upload(for request: URLRequest, fromFile url: URL, delegate: URLSessionTaskDelegate?) async throws(URLError) -> (Data, URLResponse) {
         recordedRequests.append(request)
+        recordedFiles.append((url, try? Data(contentsOf: url)))
         if let handler = dataHandler { return try await handler(request) }
         return try await resolveUpload()
     }

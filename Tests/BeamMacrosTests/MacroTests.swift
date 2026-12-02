@@ -320,7 +320,7 @@ struct MacroExpansionTests {
                 func proxy(url: URL) async throws(APIError<ErrorDto>) -> UserDto {
                     let endpoint = Beam::Endpoint<UserDto, APIError<ErrorDto>._Failure>(
                             _config,
-                            request: _config.request(.get, url: Beam::_Route.absoluteURL(url), route: "API.proxy")
+                            request: _config._request(.get, url: Beam::_Route.absoluteURL(url), route: "API.proxy")
                         ).mocking(onProxy.map { mock in
                             .init(_unchecked: { (_) async throws(APIError<ErrorDto>) in
                                     return try await mock(url)
@@ -656,11 +656,85 @@ struct MacroSyntaxRecognitionTests {
 
     @Test
     func attributeFromAnotherModuleIsNotARoute() {
-        let code = route("""
+        let source = """
+            @API(host: "https://api.example.com")
+            protocol API {
                 @Other.Get("/a")
                 func a() async throws(APIError<E>) -> Dto
+            }
+            """
+        #expect(!expansion(of: source).contains("func a() async"))
+        #expect(diagnosticMessages(of: source).contains { $0.hasPrefix("'a' has no route") })
+    }
+
+    // MARK: Members the client can't implement
+
+    /// It used to be skipped, leaving a confusing "does not conform" error.
+    @Test
+    func aMethodWithoutARouteIsAnError() {
+        let messages = diagnosticMessages(of: """
+            @API(host: "https://api.example.com")
+            protocol API {
+                func helper() async throws(APIError<E>) -> Dto
+                @Get("/a")
+                func a() async throws(APIError<E>) -> Dto
+            }
             """)
-        #expect(!code.contains("func a() async"))
+        #expect(messages == ["'helper' has no route (@Get, @Post, @Put, @Patch, @Delete, @Head, @Options, @Trace or @Socket), so the client can't implement it: add one, or move the method to an extension of the protocol"])
+    }
+
+    @Test
+    func propertiesSubscriptsAndInitializersAreErrors() {
+        let messages = diagnosticMessages(of: """
+            @API(host: "https://api.example.com")
+            protocol API {
+                var name: String { get }
+                subscript(i: Int) -> Int { get }
+                init()
+                associatedtype Item
+            }
+            """)
+        #expect(messages.count == 3)
+        #expect(messages.allSatisfy { $0.hasPrefix("An @API protocol can only declare route methods") })
+    }
+
+    /// An untyped or missing `throws` would become `APIError<Void>` silently, losing the error body.
+    @Test
+    func aRouteMustBeAsyncAndThrowTyped() {
+        func messages(_ effects: String) -> [String] {
+            diagnosticMessages(of: """
+                @API(host: "https://api.example.com")
+                protocol API {
+                    @Get("/a")
+                    func a() \(effects) -> Dto
+                }
+                """)
+        }
+        let untyped = "A route method must declare its error type: write 'throws(APIError<Void>)', or 'throws(APIError<ErrorDto>)' to decode error bodies"
+        #expect(messages("async throws") == [untyped])
+        #expect(messages("async") == [untyped])
+        #expect(messages("throws(APIError<E>)") == ["A route method must be 'async': its call goes over the network"])
+        #expect(messages("async throws(APIError<E>)").isEmpty)
+    }
+
+    @Test
+    func anUntypedThrowsOffersTheTypedOne() {
+        let file = Parser.parse(source: """
+            @API(host: "https://api.example.com")
+            protocol API {
+                @Get("/a")
+                func a() async throws -> Dto
+            }
+            """)
+        let context = BasicMacroExpansionContext()
+        _ = file.expand(macros: testMacros, contextGenerator: { _ in context })
+        let fixIt = context.diagnostics.first?.fixIts.first
+        #expect(fixIt?.message.message == "Use 'throws(APIError<Void>)'")
+        guard case .replace(_, let newNode)? = fixIt?.changes.first else {
+            Issue.record("Expected a replacement")
+            return
+        }
+        #expect(newNode.description == "throws(APIError<Void>) ")
     }
 
     @Test
@@ -794,7 +868,34 @@ struct MacroSyntaxRecognitionTests {
                 @Get
                 func a(url target: URL) async throws(APIError<E>) -> Dto
             """)
-        #expect(code.contains("request: _config.request(.get, url: Beam::_Route.absoluteURL(target), route: \"API.a\")"))
+        #expect(code.contains("request: _config._request(.get, url: Beam::_Route.absoluteURL(target), route: \"API.a\")"))
+    }
+
+    /// The URL replaces host, base and path, not the query: it is added to the URL's own.
+    @Test
+    func anAbsoluteURLKeepsTheRoutesQuery() {
+        let code = route("""
+                @Get(query: ["v": "2", "lang": "{locale}"])
+                func a(url: URL, query page: Int, _ extra: [URLQueryItem]) async throws(APIError<E>) -> Dto
+            """)
+        #expect(code.contains("_config._request(.get, url: Beam::_Route.absoluteURL(url), route: \"API.a\", routeQuery: [\"v\": .value(\"2\"), \"lang\": Beam::_Route.shared(\"locale\", Beam::APIValues.locale)], query: [Beam::_Route.query(\"page\", page), Beam::_Route.queryItems(extra)].flatMap { $0 })"))
+    }
+
+    @Test
+    func anAbsoluteURLCantHaveARoutePath() {
+        func messages(_ path: String) -> [String] {
+            diagnosticMessages(of: """
+                @API(host: "https://api.example.com")
+                protocol API {
+                    @Get(\(path))
+                    func a(url: URL, id: Int) async throws(APIError<E>) -> Dto
+                }
+                """).filter { $0.hasPrefix("A `url` parameter is the whole request URL") }
+        }
+        #expect(messages(#""/files/{id}""#).count == 1)
+        #expect(messages(#""/files""#).count == 1)
+        #expect(messages("").isEmpty)
+        #expect(messages(#""""#).isEmpty)
     }
 
     @Test
@@ -832,11 +933,11 @@ struct MacroSyntaxRecognitionTests {
                 @Socket("/chat")
                 func chat() async throws(APIError<E>) -> ChatConnection
             """)
-        #expect(code.contains("func feed() async throws(APIError<E>) -> Beam.ByteStream<Chunk> { return try await Beam::Endpoint<_, APIError<E>._Failure>("))
+        #expect(code.contains("func feed() async throws(APIError<E>) -> Beam.ByteStream<Chunk> { if let mock = onFeed { return try await mock() } return try await Beam::Endpoint<_, APIError<E>._Failure>("))
         #expect(code.contains(").stream() }"))
         #expect(code.contains("func chat() async throws(APIError<E>) -> ChatConnection { if let mock = onChat { return try await mock() } return try await Beam::Endpoint<_, APIError<E>._Failure>("))
         #expect(code.contains("var onChat: (() async throws(APIError<E>) -> ChatConnection)?"))
-        #expect(!code.contains("var onFeed"))
+        #expect(code.contains("var onFeed: (() async throws(APIError<E>) -> Beam.ByteStream<Chunk>)?"))
         #expect(code.contains(").connect() }"))
     }
 
@@ -937,6 +1038,30 @@ struct MacroSyntaxRecognitionTests {
                 @Socket("/chat")
                 func chat() async throws(APIError<E>) -> WebSocketConnection<Event, Command, E>
             """).contains("connect()"))
+    }
+
+    @Test
+    func onOpenIsSentAfterEveryHandshake() {
+        let code = route("""
+                @Socket("/chat/{room}", ping: .seconds(20))
+                func chat(room: String, onOpen subscribe: Subscribe) async throws(APIError<E>) -> WebSocketConnection<Event, Subscribe, E>
+            """)
+        #expect(code.contains("connect(socket: _config.socket.replacing(ping: Swift::Duration.seconds(20)), onOpen: Beam::_Route.onOpen(subscribe))"))
+        // Not a query item, and the mock gets it like any other parameter.
+        #expect(!code.contains("queryItems(subscribe)"))
+        #expect(code.contains("var onChat: ((String, Subscribe) async throws(APIError<E>) -> WebSocketConnection<Event, Subscribe, E>)?"))
+    }
+
+    @Test
+    func onlyOneOnOpenIsAllowed() {
+        let messages = diagnosticMessages(of: """
+            @API(host: "wss://api.example.com")
+            protocol API {
+                @Socket("/chat")
+                func chat(onOpen a: Subscribe, onOpen b: Subscribe) async throws(APIError<E>) -> WebSocketConnection<Event, Subscribe, E>
+            }
+            """)
+        #expect(messages == ["A WebSocket route takes one `onOpen` parameter: pass several messages as an array, sent in order"])
     }
 
     @Test

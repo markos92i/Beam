@@ -18,17 +18,18 @@ extension Call {
 
     // MARK: - Connect
 
-    func connect<Outgoing>(socket socketConfig: SocketConfig) async throws(APIError<Failure>) -> WebSocketConnection<Success, Outgoing, Failure> {
+    /// `opening` is sent after every handshake, before the connection is served.
+    func connect<Outgoing>(socket socketConfig: SocketConfig, opening: [URLSessionWebSocketTask.Message] = []) async throws(APIError<Failure>) -> WebSocketConnection<Success, Outgoing, Failure> {
         let decoding = endpoint.responseBody
         let (stateStream, state) = AsyncStream<WebSocketConnectionState>.makeStream(bufferingPolicy: .bufferingNewest(1))
 
-        let first = try await openConnection(socket: socketConfig)
+        let first = try await openConnection(socket: socketConfig, opening: opening)
         state.yield(.connected)
 
         let socket = Socket(log: log, id: id, config: socketConfig, task: first.task)
         let (messages, events) = ThrowingStream<Success, APIError<Failure>>.makeStream()
         let run = Task(name: "Beam.WebSocket.run") { [self] in
-            await serve(from: first.task, on: socket, config: socketConfig, decoding: decoding, state: state, events: events)
+            await serve(from: first.task, on: socket, config: socketConfig, opening: opening, decoding: decoding, state: state, events: events)
         }
         // The consumer stopped iterating, or released `messages`: close the socket. Capturing the
         // connection here would keep `messages` alive forever.
@@ -50,6 +51,7 @@ extension Call {
         from first: URLSessionWebSocketTask,
         on socket: Socket,
         config socketConfig: SocketConfig,
+        opening: [URLSessionWebSocketTask.Message],
         decoding: BodyDecoder<Message>,
         state: StateContinuation,
         events: ThrowingStream<Message, APIError<Failure>>.Continuation
@@ -89,7 +91,7 @@ extension Call {
             if delivered.load(ordering: .relaxed) || clock.now - openedAt >= config.timeout { budget.reset() }
 
             do throws(APIError<Failure>) {
-                task = try await openConnection(socket: socketConfig, after: (failure, clock.now - openedAt), budget: budget, progress: progress).task
+                task = try await openConnection(socket: socketConfig, opening: opening, after: (failure, clock.now - openedAt), budget: budget, progress: progress).task
             } catch {
                 // Cancelled: `disconnect()` was called, or `messages` was released.
                 let cancelled = Task.isCancelled
@@ -117,6 +119,7 @@ extension Call {
     /// `SocketConfig.reconnect`, with `drop` as its first failed attempt.
     func openConnection(
         socket socketConfig: SocketConfig,
+        opening: [URLSessionWebSocketTask.Message] = [],
         after drop: (failure: APIError<Failure>, lifetime: Duration)? = nil,
         budget: RetryBudget = RetryBudget(),
         progress: ConnectionProgress? = nil
@@ -141,6 +144,16 @@ extension Call {
                 }
                 opened = (handshake.task, handshake.protocol)
                 let upgraded = handshake.response.httpStatus.succeeds(for: .connection)
+                // Part of opening: a failed send is a failed attempt, repeated like a handshake.
+                if upgraded {
+                    for message in opening {
+                        do throws(WebSocketError) {
+                            try await Socket.send(message, on: handshake.task, log: log, id: id)
+                        } catch {
+                            throw APIError(error)
+                        }
+                    }
+                }
                 return Response(http: handshake.response, body: upgraded ? .stream : .data(Data()))
             } output: { _ throws(APIError<Failure>) in
                 guard let opened else { throw .connection(.unexpectedDisconnection) }

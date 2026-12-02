@@ -83,6 +83,24 @@ protocol ChatAPI {
     func join(room: String) async throws(APIError<Void>) -> WebSocketConnection<RoomMessage, RoomMessage, Void>
 }
 
+/// The host of ``FeedSocketAPI``: the port of the server each test starts.
+private enum SocketHost {
+    static let value = Mutex("ws://127.0.0.1:9")
+    static var current: String { value.withLock { $0 } }
+}
+
+@API(host: SocketHost.current)
+protocol FeedSocketAPI {
+    @Socket("/feed")
+    func feed(onOpen subscribe: RoomMessage) async throws(APIError<Void>) -> WebSocketConnection<RoomMessage, RoomMessage, Void>
+
+    @Socket("/feeds")
+    func feeds(onOpen subscriptions: [RoomMessage]) async throws(APIError<Void>) -> WebSocketConnection<RoomMessage, RoomMessage, Void>
+
+    @Socket("/maybe")
+    func maybe(onOpen subscribe: RoomMessage?) async throws(APIError<Void>) -> WebSocketConnection<RoomMessage, RoomMessage, Void>
+}
+
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct WebSocketBehaviourTests {
     // MARK: - Mocks
@@ -100,6 +118,93 @@ struct WebSocketBehaviourTests {
         #expect(sent.withLock { $0 } == [RoomMessage(text: "hola")])
         await connection.disconnect()
         #expect(try await messages.next() == nil)
+    }
+
+    /// `send(data:)` and `send(text:)` reach the mock too (they used to be dropped).
+    @Test
+    func aMocksRawSendsReachOnFrame() async throws {
+        let frames = Mutex<[String]>([])
+        let connection = WebSocketConnection<RoomMessage, RoomMessage, Void>.mock(onFrame: { frame in
+            let text = switch frame {
+            case .string(let text): "text: \(text)"
+            case .data(let data): "data: \(data.count) bytes"
+            @unknown default: "unknown"
+            }
+            frames.withLock { $0.append(text) }
+        })
+        try await connection.send(text: "hola")
+        try await connection.send(data: Data([1, 2, 3]))
+        #expect(frames.withLock { $0 } == ["text: hola", "data: 3 bytes"])
+        await connection.disconnect()
+    }
+
+    /// A test or preview can push messages while the mock connection is open.
+    @Test
+    func aMockReceivesMessagesThatArriveLater() async throws {
+        let (incoming, server) = AsyncStream<RoomMessage>.makeStream()
+        let connection = WebSocketConnection<RoomMessage, RoomMessage, Void>.mock(incoming)
+        var messages = connection.messages.makeAsyncIterator()
+
+        server.yield(RoomMessage(text: "first"))
+        #expect(try await messages.next() == RoomMessage(text: "first"))
+        server.yield(RoomMessage(text: "second"))
+        #expect(try await messages.next() == RoomMessage(text: "second"))
+
+        await connection.disconnect()
+        #expect(try await messages.next() == nil)
+    }
+
+    // MARK: - Opening messages
+
+    /// The subscription a reconnection must repeat: sent first on every connection.
+    @Test
+    func onOpenIsSentFirstAfterEveryHandshake() async throws {
+        let server = try await LocalWebSocketServer { connection, index in
+            if index == 0 {
+                try? await Task.sleep(for: .milliseconds(200))
+                connection.close(1011)
+            }
+        }
+        defer { server.stop() }
+        let subscribe = RoomMessage(text: "subscribe")
+        let connection = try await endpoint(server).connect(onOpen: [subscribe, RoomMessage(text: "since 5")]) as WebSocketConnection<RoomMessage, RoomMessage, Void>
+        defer { Task { await connection.disconnect() } }
+        try await connection.send(RoomMessage(text: "hola"))
+
+        #expect(await eventually(within: limit) { server.connections.count == 2 && server.connections[1].frames.count == 2 })
+        let first = server.connections[0].frames.map(\.text)
+        let second = server.connections[1].frames.map(\.text)
+        #expect(first == [#"{"text":"subscribe"}"#, #"{"text":"since 5"}"#, #"{"text":"hola"}"#])
+        #expect(second == [#"{"text":"subscribe"}"#, #"{"text":"since 5"}"#])
+    }
+
+    /// The route's `onOpen` takes one message, an array, or an optional that sends nothing when `nil`.
+    @Test
+    func aRoutesOnOpenTakesAMessageAnArrayOrNothing() async throws {
+        let server = try await LocalWebSocketServer()
+        defer { server.stop() }
+        SocketHost.value.withLock { $0 = server.host }
+        let api = FeedSocketAPIClient()
+
+        let one = try await api.feed(onOpen: RoomMessage(text: "a"))
+        let many = try await api.feeds(onOpen: [RoomMessage(text: "b"), RoomMessage(text: "c")])
+        let none = try await api.maybe(onOpen: nil)
+        defer { Task { await one.disconnect(); await many.disconnect(); await none.disconnect() } }
+
+        #expect(await eventually(within: limit) { server.connections.count == 3 && server.connections.map(\.frames.count).reduce(0, +) == 3 })
+        let sent = Set(server.connections.map { $0.frames.map(\.text) })
+        #expect(sent == [[#"{"text":"a"}"#], [#"{"text":"b"}"#, #"{"text":"c"}"#], []])
+    }
+
+    @Test
+    func onOpenStringsAreSentAsText() async throws {
+        let server = try await LocalWebSocketServer()
+        defer { server.stop() }
+        let connection = try await endpoint(server).connect(onOpen: ["hello"]) as WebSocketConnection<String, String, Void>
+        defer { Task { await connection.disconnect() } }
+        #expect(await eventually(within: limit) { server.connections.first?.frames.count == 1 })
+        #expect(server.connections.first?.frames.first?.isText == true)
+        #expect(server.connections.first?.frames.first?.text == "hello")
     }
 
     // MARK: - Close codes

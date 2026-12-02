@@ -336,6 +336,21 @@ public enum _Route {
     @available(*, unavailable, message: "`resumeFrom` is the resume data of a cancelled transfer and must be a non-optional Data")
     public static func resumeData<T>(_ value: T) -> Data { fatalError() }
 
+    // MARK: - Opening messages (`onOpen: T` in `@Socket`)
+
+    public static func onOpen<T>(_ messages: [T]) -> [T] {
+        messages
+    }
+
+    public static func onOpen<T>(_ message: T) -> [T] {
+        [message]
+    }
+
+    /// `nil` sends nothing.
+    public static func onOpen<T>(_ message: T?) -> [T] {
+        message.map { [$0] } ?? []
+    }
+
     // MARK: - Background
 
     /// Only called when `@API(background:)` is set.

@@ -167,16 +167,41 @@ public struct APIConfiguration: Sendable {
         _request(method, path, values: values.mapValues(_Route.Value.value), query: query, headers: headers, body: body)
     }
 
-    /// A request to an absolute URL, ignoring `host` and `base`.
+    /// A request to an absolute URL, ignoring `host` and `base`; `query` is added to the URL's own.
     /// - Parameter route: Name that groups its error reports, e.g. `"DocumentsAPI.download"`.
     public func request(
         _ method: HTTPMethod,
         url: URL,
         route: String,
+        query: [URLQueryItem] = [],
         headers: [String: String]? = nil,
         body: HTTPBody? = nil
     ) -> APIRequest {
-        APIRequest(method: method, host: url.absoluteString, path: "", pathTemplate: route, headers: headers ?? self.headers, body: body)
+        _request(method, url: url, route: route, query: query, headers: headers, body: body)
+    }
+
+    /// Used by @API.
+    public func _request(
+        _ method: HTTPMethod,
+        url: URL,
+        route: String,
+        routeQuery: KeyValuePairs<String, _Route.Value> = [:],
+        query: [URLQueryItem] = [],
+        headers: [String: String]? = nil,
+        body: HTTPBody? = nil
+    ) -> APIRequest {
+        let (items, missing) = Self.resolve(routeQuery)
+        var request = APIRequest(
+            method: method,
+            host: url.absoluteString,
+            path: "",
+            pathTemplate: route,
+            query: items + query,
+            headers: headers ?? self.headers,
+            body: body
+        )
+        request.missingValue = missing
+        return request
     }
 
     /// Used by @API.
@@ -192,16 +217,7 @@ public struct APIConfiguration: Sendable {
         let headers = headers ?? self.headers
         let base = base
         let resolved = RoutePath(base: base, template: path, values: values)
-        var missing = resolved.missing
-
-        var items: [URLQueryItem] = []
-        for (name, value) in routeQuery {
-            switch value {
-            case .value(let text): items.append(URLQueryItem(name: name, value: text))
-            case .omitted: break
-            case .missing(let valueName): missing = missing ?? valueName
-            }
-        }
+        let (items, missingQuery) = Self.resolve(routeQuery)
 
         var request = APIRequest(
             method: method,
@@ -213,8 +229,22 @@ public struct APIConfiguration: Sendable {
             body: body
         )
         request.percentEncodedPath = resolved.percentEncodedPath
-        request.missingValue = missing
+        request.missingValue = resolved.missing ?? missingQuery
         return request
+    }
+
+    /// The items of a route's `query:`, and the first value it found missing.
+    private static func resolve(_ routeQuery: KeyValuePairs<String, _Route.Value>) -> (items: [URLQueryItem], missing: String?) {
+        var items: [URLQueryItem] = []
+        var missing: String?
+        for (name, value) in routeQuery {
+            switch value {
+            case .value(let text): items.append(URLQueryItem(name: name, value: text))
+            case .omitted: break
+            case .missing(let valueName): missing = missing ?? valueName
+            }
+        }
+        return (items, missing)
     }
 }
 

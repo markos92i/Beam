@@ -83,7 +83,7 @@ public actor TokenAuth: AuthProtocol {
         self.onRefresh = refresh
         self.onSessionLost = onSessionLost
         self.applyToken = { token, request in
-            request.addValue("Bearer \(token.value)", forHTTPHeaderField: "Authorization")
+            request.setValue("Bearer \(token.value)", forHTTPHeaderField: "Authorization")
         }
     }
 

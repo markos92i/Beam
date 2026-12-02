@@ -31,8 +31,18 @@ public struct APIMacro: PeerMacro {
         let protocolName = protocolDecl.name.text
         var functions: [FunctionInfo] = []
         for member in protocolDecl.memberBlock.members {
-            guard let funcDecl = member.decl.as(FunctionDeclSyntax.self),
-                  let route = parseRoute(of: funcDecl, in: context) else { continue }
+            // The client implements only routes; any other requirement would leave it not conforming.
+            guard let funcDecl = member.decl.as(FunctionDeclSyntax.self) else {
+                if member.decl.is(VariableDeclSyntax.self) || member.decl.is(SubscriptDeclSyntax.self) || member.decl.is(InitializerDeclSyntax.self) {
+                    context.diagnose(Diagnostic(node: member.decl, message: MacroDiagnostic.notARoute))
+                }
+                continue
+            }
+            guard let route = parseRoute(of: funcDecl, in: context) else {
+                context.diagnose(Diagnostic(node: funcDecl.name, message: MacroDiagnostic.methodWithoutRoute(funcDecl.name.text)))
+                continue
+            }
+            diagnoseEffects(of: funcDecl, in: context)
             let function = parseFunctionSignature(funcDecl, route: route)
             diagnoseContent(of: function, declaredBy: funcDecl, in: context)
             functions.append(function)
@@ -143,6 +153,8 @@ public struct APIMacro: PeerMacro {
                 role = route.taskKind == "upload" ? .uploadFile : .absoluteURL
             } else if externalName == "resumeFrom", ["upload", "download"].contains(route.taskKind) {
                 role = .resumeData
+            } else if externalName == "onOpen", route.taskKind == "stream" {
+                role = .onOpen
             } else {
                 role = .unlabeled
             }
@@ -153,10 +165,36 @@ public struct APIMacro: PeerMacro {
             name: funcDecl.name.text,
             params: params,
             returnType: funcDecl.signature.returnClause?.type.trimmedDescription,
-            // Used as written; its failure type is read through `APIError._Failure`.
+            // Used as written; its failure type is read through `APIError._Failure`. Without one
+            // (`untypedThrows`), `APIError<Void>` only keeps the expansion well-formed.
             errorType: funcDecl.signature.effectSpecifiers?.throwsClause?.type?.trimmedDescription ?? "APIError<Void>",
             route: route
         )
+    }
+
+    /// The client's methods are `async throws(E)`: a protocol requirement without them isn't implemented,
+    /// and an untyped `throws` would lose the error body silently.
+    private static func diagnoseEffects(of funcDecl: FunctionDeclSyntax, in context: some MacroExpansionContext) {
+        let effects = funcDecl.signature.effectSpecifiers
+        if effects?.asyncSpecifier == nil {
+            context.diagnose(Diagnostic(node: funcDecl.name, message: MacroDiagnostic.routeNotAsync))
+        }
+        guard let throwsClause = effects?.throwsClause else {
+            context.diagnose(Diagnostic(node: funcDecl.name, message: MacroDiagnostic.untypedThrows))
+            return
+        }
+        guard throwsClause.type == nil else { return }
+        let typed = ThrowsClauseSyntax(
+            throwsSpecifier: throwsClause.throwsSpecifier.with(\.trailingTrivia, []),
+            leftParen: .leftParenToken(),
+            type: TypeSyntax(stringLiteral: "APIError<Void>"),
+            rightParen: .rightParenToken(trailingTrivia: throwsClause.throwsSpecifier.trailingTrivia)
+        )
+        context.diagnose(Diagnostic(
+            node: throwsClause,
+            message: MacroDiagnostic.untypedThrows,
+            fixIt: FixIt(message: MacroFixIt.typeTheThrows, changes: [.replace(oldNode: Syntax(throwsClause), newNode: Syntax(typed))])
+        ))
     }
 
     private static func diagnoseContent(of fn: FunctionInfo, declaredBy funcDecl: FunctionDeclSyntax, in context: some MacroExpansionContext) {
@@ -173,6 +211,10 @@ public struct APIMacro: PeerMacro {
                 if param.role == .body { diagnose(param.syntax, .socketBody) }
                 if param.role == .absoluteURL { diagnose(param.syntax, .socketURL) }
             }
+            // Only the first would be sent: pass several messages as one array.
+            for param in fn.params.filter({ $0.role == .onOpen }).dropFirst() {
+                diagnose(param.syntax, .repeatedOnOpen)
+            }
             if let ping = fn.route.options["ping"], let seconds = literalSeconds(ping), !(1...300).contains(seconds) {
                 diagnose(funcDecl.name, .pingOutOfRange(ping))
             }
@@ -185,6 +227,10 @@ public struct APIMacro: PeerMacro {
             if body == nil, file == nil { diagnose(funcDecl.name, .uploadWithoutContent) }
         default:
             if let contentless, let body { diagnose(body.syntax, .contentNotAllowed(contentless)) }
+        }
+        // The absolute URL replaces host, base and path: a route path would be dropped.
+        if let url = fn.params.first(where: { $0.role == .absoluteURL }), fn.route.taskKind != "stream", fn.route.path != "\"\"" {
+            diagnose(url.syntax, .pathWithURL)
         }
     }
 
@@ -298,7 +344,7 @@ public struct APIMacro: PeerMacro {
             let mock = fn.mockName.map { "if let mock = \($0) { return try await mock(\(fn.params.map(\.internalName).joined(separator: ", "))) }\n        " } ?? ""
             return """
                 \(signature) -> \(fn.returnType ?? "Void") {
-                    \(mock)return try await \(endpoint).\(fn.route.taskKind == "stream" ? "connect(\(socketExpression(fn.route.options).map { "socket: \($0)" } ?? ""))" : "stream()")
+                    \(mock)return try await \(endpoint).\(fn.route.taskKind == "stream" ? "connect(\(connectArguments(fn)))" : "stream()")
                 }
             """
         case "upload", "download":
@@ -417,6 +463,15 @@ public struct APIMacro: PeerMacro {
         overridesExpression(of: "config", configOverrides.map { ($0.0, $0.1, $0.2) }, options)
     }
 
+    private static func connectArguments(_ fn: FunctionInfo) -> String {
+        var arguments: [String] = []
+        if let socket = socketExpression(fn.route.options) { arguments.append("socket: \(socket)") }
+        if let onOpen = fn.params.first(where: { $0.role == .onOpen }) {
+            arguments.append("onOpen: Beam::_Route.onOpen(\(onOpen.internalName))")
+        }
+        return arguments.joined(separator: ", ")
+    }
+
     private static func socketExpression(_ options: [String: String]) -> String? {
         overridesExpression(of: "socket", socketOverrides.map { ($0.0, $0.0, $0.1) }, options)
     }
@@ -431,22 +486,20 @@ public struct APIMacro: PeerMacro {
     private static func requestExpression(_ fn: FunctionInfo, in protocolName: String) -> String {
         let kind = fn.route.taskKind
         var arguments = [".\(fn.route.method)"]
-        let function: String
         if kind != "stream", let url = fn.params.first(where: { $0.role == .absoluteURL }) {
-            function = "request"
+            // A route path with `url` is diagnosed (`pathWithURL`).
             arguments += ["url: Beam::_Route.absoluteURL(\(url.internalName))", "route: \"\(protocolName).\(fn.name)\""]
         } else {
-            function = "_request"
             arguments.append(fn.route.path)
             if let values = pathValuesExpression(fn) { arguments.append("values: \(values)") }
-            if let routeQuery = routeQueryExpression(fn) { arguments.append("routeQuery: \(routeQuery)") }
-            if let query = queryItemsExpression(fn.params) { arguments.append("query: \(query)") }
         }
+        if let routeQuery = routeQueryExpression(fn) { arguments.append("routeQuery: \(routeQuery)") }
+        if let query = queryItemsExpression(fn.params) { arguments.append("query: \(query)") }
         if let headers = headersExpression(fn) { arguments.append("headers: \(headers)") }
         if !["upload", "stream"].contains(kind), let body = fn.params.first(where: { $0.role == .body }) {
             arguments.append("body: Beam::_Route.body(\(body.internalName))")
         }
-        return "_config.\(function)(\(arguments.joined(separator: ", ")))"
+        return "_config._request(\(arguments.joined(separator: ", ")))"
     }
 
     private static func pathValuesExpression(_ fn: FunctionInfo) -> String? {
@@ -514,9 +567,9 @@ public struct APIMacro: PeerMacro {
 
     // MARK: - Mock Properties
 
-    /// Byte streams aren't mockable: a test can't build a `ByteStream`. Sockets return `WebSocketConnection.mock`.
+    /// Every route is mockable: streams return `ByteStream.mock`, sockets `WebSocketConnection.mock`.
     private static func assignMockNames(_ functions: inout [FunctionInfo]) {
-        let mockable = functions.indices.filter { functions[$0].route.taskKind != "bytes" }
+        let mockable = Array(functions.indices)
         var nameCounts: [String: Int] = [:]
         for index in mockable { nameCounts[functions[index].name, default: 0] += 1 }
 
@@ -559,6 +612,8 @@ enum ParamRole: Equatable {
     case absoluteURL
     case uploadFile
     case resumeData
+    /// The messages a `@Socket` route sends after every handshake.
+    case onOpen
     case unlabeled
 }
 

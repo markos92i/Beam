@@ -21,6 +21,9 @@ import Testing
 protocol PostmanSSEAPI {
     @Get("/server-events/{count}", task: .bytes, auth: .optional)
     func events(count: Int) async throws(APIError<Void>) -> ByteStream<String>
+
+    @Get("/server-events/{count}", task: .bytes, auth: .optional)
+    func sse(count: Int) async throws(APIError<Void>) -> EventStream<SSEvent>
 }
 
 // MARK: - Network Tests
@@ -44,11 +47,13 @@ struct ByteStreamNetworkTests {
 
     @Test("SSE — finite events parsed with correct structure")
     func sseFromPostmanEcho() async throws {
-        let stream = try await PostmanSSEAPIClient().events(count: 3)
+        // A GET event stream reconnects when the server closes it: read the events it sent, then stop.
+        let stream = try await PostmanSSEAPIClient().sse(count: 3)
 
         var events: [SSEvent] = []
-        for try await event in stream.sseRawEvents() {
+        for try await event in stream {
             events.append(event)
+            if events.count == 3 { break }
         }
 
         #expect(events.count == 3)
@@ -59,11 +64,13 @@ struct ByteStreamNetworkTests {
 
     @Test("SSE — events have sequential IDs")
     func sseSequentialIds() async throws {
-        let stream = try await PostmanSSEAPIClient().events(count: 5)
+        // A GET event stream reconnects when the server closes it: read the events it sent, then stop.
+        let stream = try await PostmanSSEAPIClient().sse(count: 5)
 
         var events: [SSEvent] = []
-        for try await event in stream.sseRawEvents() {
+        for try await event in stream {
             events.append(event)
+            if events.count == 5 { break }
         }
 
         #expect(events.count == 5)

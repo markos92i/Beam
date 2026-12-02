@@ -108,6 +108,10 @@ protocol TypeShapesAPI {
     @Get
     func follow(url target: URL) async throws(APIError<Void>) -> ResponseMock
 
+    /// The query of an absolute-URL route is added to the URL's own (it used to be dropped).
+    @Get(query: ["v": "2"])
+    func followPage(url: URL, query page: Int, _ extra: [URLQueryItem]) async throws(APIError<Void>) -> ResponseMock
+
     /// Typealias of `ByteStream<T>`: the element type is inferred, not parsed.
     @Get("/stream", task: .bytes)
     func stream() async throws(APIError<Void>) -> ShapeChunks
@@ -411,6 +415,23 @@ struct MacroSyntaxShapeTests {
     }
 
     @Test
+    func anAbsoluteURLKeepsItsQueryAndAddsTheRoutes() async throws {
+        let recorder = Recorder()
+        let signed = URL(string: "https://cdn.example.com/f.pdf?sig=ab%2Bcd%3D&cred=a%2Fb")!
+        _ = try await TypeShapesAPIClient(session: recorder.session()).followPage(url: signed, query: 3, [.init(name: "x", value: "y")])
+        #expect(recorder.request?.url?.absoluteString == "https://cdn.example.com/f.pdf?sig=ab%2Bcd%3D&cred=a%2Fb&v=2&page=3&x=y")
+    }
+
+    /// A signed URL's percent-encoding is kept as is: `%2B` read back as `+` is a space.
+    @Test
+    func anAbsoluteURLsQueryIsNotReencoded() async throws {
+        let recorder = Recorder()
+        let signed = URL(string: "https://cdn.example.com/f.pdf?sig=ab%2Bcd%3D&cred=a%2Fb")!
+        _ = try await TypeShapesAPIClient(session: recorder.session()).follow(url: signed)
+        #expect(recorder.request?.url?.absoluteString == signed.absoluteString)
+    }
+
+    @Test
     func typealiasOfByteStreamInfersItsElementType() async throws {
         let lines = [ResponseMock(id: "a", value: 1), ResponseMock(id: "b", value: 2)]
             .map { String(decoding: json($0), as: UTF8.self) }
@@ -423,6 +444,13 @@ struct MacroSyntaxShapeTests {
         var ids: [String] = []
         for try await chunk in stream.jsonLines() { ids.append(chunk.id) }
         #expect(ids == ["a", "b"])
+
+        // A byte stream route is mockable like any other (the README's example shape).
+        var api = TypeShapesAPIClient()
+        api.onStream = { .mock(Data((lines + "\n").utf8)) }
+        var mocked: [String] = []
+        for try await chunk in try await api.stream().jsonLines() { mocked.append(chunk.id) }
+        #expect(mocked == ["a", "b"])
     }
 
     // MARK: - Headers evaluated per request

@@ -85,9 +85,34 @@ public struct Endpoint<Success: Sendable, Failure: Sendable>: Sendable {
         try await call().stream()
     }
 
+    /// Opens Server-Sent Events whose data is read as `Success`, reconnecting per the route's `retry`.
+    /// Chosen by the declared type; disfavoured so an unannotated `stream()` stays a ``ByteStream``.
+    @_disfavoredOverload
+    public func stream() async throws(APIError<Failure>) -> EventStream<Success> {
+        try await call().events()
+    }
+
     /// Opens a WebSocket whose messages are read as `Success`, with the API's `SocketConfig` unless `socket` is given.
     public func connect<Outgoing>(socket: SocketConfig? = nil) async throws(APIError<Failure>) -> WebSocketConnection<Success, Outgoing, Failure> {
         try await call().connect(socket: socket ?? api.socket)
+    }
+
+    /// Like ``connect(socket:)``, sending `onOpen` in order after every handshake, before any message is
+    /// read: e.g. the subscription a reconnection must repeat. Encoded as `send(_:)` does.
+    public func connect<Outgoing: Encodable & Sendable>(socket: SocketConfig? = nil, onOpen: [Outgoing]) async throws(APIError<Failure>) -> WebSocketConnection<Success, Outgoing, Failure> {
+        let socket = socket ?? api.socket
+        var opening: [URLSessionWebSocketTask.Message] = []
+        for value in onOpen {
+            let data: Data
+            do { data = try config.json.encode(value) } catch { throw .coding(error) }
+            opening.append(socket.jsonFrames == .binary ? .data(data) : .string(String(decoding: data, as: UTF8.self)))
+        }
+        return try await call().connect(socket: socket, opening: opening)
+    }
+
+    /// Like ``connect(socket:)``, sending `onOpen` as text messages after every handshake.
+    public func connect(socket: SocketConfig? = nil, onOpen: [String]) async throws(APIError<Failure>) -> WebSocketConnection<Success, String, Failure> {
+        try await call().connect(socket: socket ?? api.socket, opening: onOpen.map { .string($0) })
     }
 }
 
@@ -123,7 +148,7 @@ public typealias ProgressHandler = @MainActor @Sendable (Progress) -> Void
 
 extension Endpoint {
     /// Answers data, upload and download calls instead of the network, skipping interceptors, auth and monitors.
-    /// Byte streams and WebSockets ignore it.
+    /// Byte streams, event streams and WebSockets ignore it.
     public struct Mock: @unchecked Sendable {
         let answer: (_ resume: Data?) async throws(APIError<Failure>) -> Success
 
